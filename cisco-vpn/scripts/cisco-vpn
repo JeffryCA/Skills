@@ -1,0 +1,453 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pexpect>=4.9,<5", "pyotp>=2.9,<3"]
+# ///
+"""Cisco VPN for macOS. Use private local shortcut files."""
+
+import getpass
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import warnings
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pexpect
+import pyotp
+
+ROOTS = [Path("/opt/cisco") / name for name in ("secureclient", "anyconnect")]
+warnings.simplefilter("error", getpass.GetPassWarning)
+
+
+def stop(message):
+    raise SystemExit(message)
+
+
+def cli():
+    for root in ROOTS:
+        path = root / "bin/vpn"
+        if path.is_file():
+            return str(path)
+    stop("Install Cisco Secure Client with VPN from your IT portal.")
+
+
+def query(action):
+    return subprocess.run(
+        [cli(), action], capture_output=True, text=True, timeout=15, check=True
+    ).stdout
+
+
+def clean(value):
+    return bool(value and value.isprintable() and len(value) <= 512)
+
+
+def discover():
+    hosts = []
+    for item in re.findall(r"^[ \t]*>[ \t]+([^\r\n]+)", query("hosts"), re.MULTILINE):
+        item = item.strip()
+        if clean(item) and not item.startswith("-") and item not in hosts:
+            hosts.append(item)
+    home = Path.home()
+    for path in [home / ".vpn/.anyconnect", home / ".anyconnect"]:
+        try:
+            prefs = ET.parse(path)
+        except (OSError, ET.ParseError):
+            continue
+        last = prefs.findtext(".//DefaultHostName") or prefs.findtext(
+            ".//DefaultHostAddress"
+        )
+        if last in hosts:
+            hosts.remove(last)
+            hosts.insert(0, last)
+            print("The first VPN is the one Cisco has selected by default.")
+            break
+    for i, host in enumerate(hosts, 1):
+        print(f"{i}. {host}")
+    if not hosts:
+        print("Cisco has no saved VPNs. Ask your IT team for the VPN address.")
+    return hosts
+
+
+def terminal():
+    if not sys.stdin.isatty():
+        stop("Run this command privately in Terminal.")
+
+
+def choose(question, options):
+    print(f"\n{question}")
+    for i, option in enumerate(options, 1):
+        print(f"{i}. {option}")
+    while True:
+        answer = (
+            input(
+                f"Enter a number from 1 to {len(options)}, b to go back or q to quit: "
+            )
+            .strip()
+            .lower()
+        )
+        if answer == "q":
+            stop("Cancelled. Nothing saved.")
+        if answer == "b":
+            return 0
+        if answer in map(str, range(1, len(options) + 1)):
+            return int(answer)
+        print("Please choose one of the numbers shown above.")
+
+
+def destination():
+    while True:
+        print("\nWhich VPN do you want to use?")
+        hosts = discover()
+        print(f"{len(hosts) + 1}. Enter a different VPN address")
+        while True:
+            choice = input("Type a number, a VPN address or q to quit: ").strip()
+            if choice.lower() == "q":
+                stop("Cancelled. Nothing saved.")
+            if choice in map(str, range(1, len(hosts) + 1)):
+                host = hosts[int(choice) - 1]
+                break
+            if choice == str(len(hosts) + 1):
+                choice = input(
+                    "Enter the VPN address from your IT team (e.g. vpn.example.org), or press Enter to go back: "
+                ).strip()
+                if not choice:
+                    continue
+            if (
+                re.fullmatch(
+                    r"[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?(?:/[\w./~-]+)?", choice
+                )
+                and not choice.isdecimal()
+            ):
+                host = choice
+                break
+            print("Choose a number above or enter an address without https://.")
+        print(f"\nYou chose {host}.")
+        if host.partition(" (")[0].lower() == "vpn.rwth-aachen.de":
+            option = choose(
+                "What should go through the RWTH VPN?",
+                [
+                    "Only RWTH sites and services (Split Tunnel)",
+                    "All internet traffic (Full Tunnel)",
+                    "I use a different group",
+                    "Cisco never asks me to choose a group",
+                ],
+            )
+            if option in (1, 2):
+                return host, ("RWTH-VPN (Split Tunnel)", "RWTH-VPN (Full Tunnel)")[
+                    option - 1
+                ]
+            if option == 4:
+                return host, ""
+        else:
+            option = choose(
+                "When you sign in to Cisco, do you see a Group menu?",
+                [
+                    "No, I go straight to sign-in",
+                    "Yes, I know my group name",
+                    "I'm not sure. Show me where to look",
+                ],
+            )
+            if option == 1:
+                return host, ""
+            if option == 3:
+                print(
+                    "Open Cisco Secure Client, select this VPN and click Connect. Look for Group above your username. Note the name, then cancel before signing in."
+                )
+                continue
+        if option:
+            group = input(
+                "Type the name shown under Group in Cisco, without the number (Enter to go back): "
+            ).strip()
+            if clean(group):
+                return host, group
+
+
+def verification():
+    while True:
+        mode = choose(
+            "How should this Mac sign in automatically?",
+            [
+                "Use my password and generate a new code each time",
+                "Use only my password (Cisco never asks for a code)",
+            ],
+        )
+        if mode == 0:
+            return False
+        if mode == 2:
+            return None
+        print(
+            "This saves your password and the key that generates codes together in a local, unencrypted file. Only continue if your IT team allows it."
+        )
+        print(
+            "When adding an authenticator in your account's security settings, look for 'Can't scan?' or 'Enter manually' beside the QR code."
+        )
+        print(
+            "A changing code alone won't work. If you don't have the setup key, press Ctrl+C to cancel."
+        )
+        seed = (
+            "".join(
+                getpass.getpass(
+                    "Paste the long setup key, or press Enter to go back: "
+                ).split()
+            )
+            .upper()
+            .rstrip("=")
+        )
+        if not seed:
+            continue
+        if not re.fullmatch("[A-Z2-7]{16,}", seed) or len(seed) % 8 not in (
+            0,
+            2,
+            4,
+            5,
+            7,
+        ):
+            print(
+                "That doesn't look like a setup key. Check the setup key and try again."
+            )
+            continue
+        check = getpass.getpass(
+            "To check the key once, type the six digits in your authenticator: "
+        ).strip()
+        if re.fullmatch("[0-9]{6}", check) and pyotp.TOTP(seed).verify(
+            check, valid_window=1
+        ):
+            return seed
+        print("The code didn't match. Check the setup key and try again.")
+
+
+def shortcut(name, create=False):
+    validate_name(name)
+    folder = Path.home() / ".config" / "cisco-vpn"
+    if create:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        meta = folder.lstat()
+    except FileNotFoundError:
+        stop("No shortcuts yet. Run cisco-vpn setup in Terminal.")
+    if (
+        not stat.S_ISDIR(meta.st_mode)
+        or meta.st_uid != os.getuid()
+        or meta.st_mode & 0o077
+    ):
+        stop(
+            "Use a private directory owned by you with permissions 700 for ~/.config/cisco-vpn."
+        )
+    return folder / f"{name}.json"
+
+
+def save(name, host, group, user, password, seed):
+    path = shortcut(name, create=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(
+                {
+                    "host": host,
+                    "group": group,
+                    "username": user,
+                    "password": password,
+                    "totp": seed,
+                },
+                f,
+            )
+            f.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return path
+
+
+def load(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        stop("Unknown shortcut. Run cisco-vpn setup in Terminal.")
+    with os.fdopen(fd) as f:
+        meta = os.fstat(fd)
+        if (
+            not stat.S_ISREG(meta.st_mode)
+            or meta.st_uid != os.getuid()
+            or meta.st_mode & 0o077
+            or meta.st_nlink != 1
+        ):
+            stop("Use a private shortcut file owned by you with permissions 600.")
+        data = json.load(f)
+    host, group, user, password, seed = (
+        data[k] for k in ("host", "group", "username", "password", "totp")
+    )
+    if (
+        not all(clean(v) for v in (host, user, password))
+        or host.startswith("-")
+        or (group != "" and not clean(group))
+    ):
+        stop("Invalid shortcut. Run cisco-vpn setup again.")
+    if seed is not None:
+        if not re.fullmatch("[A-Z2-7]{16,}", seed):
+            stop("Invalid setup key. Run cisco-vpn setup again.")
+        pyotp.TOTP(seed).byte_secret()
+    return host, group, user, password, seed
+
+
+def setup():
+    terminal()
+    print("Press Ctrl+C at any time to cancel without saving.")
+    while True:
+        host, group = destination()
+        seed = verification()
+        if seed is not False:
+            break
+    print(f"\nVPN: {host}  Group: {group or 'none'}")
+    name = input(
+        "What would you like to call this VPN? Use one word, like work or school: "
+    ).strip()
+    if shortcut(name, create=True).exists() and (
+        input("That name is taken. Type yes to replace it or press Enter to cancel: ")
+        != "yes"
+    ):
+        stop("Unchanged.")
+    print(
+        "Use the same details you enter in Cisco. Your VPN password may differ from your usual password."
+    )
+    user = input("What's your VPN username? ").strip()
+    password = getpass.getpass("Type your VPN password (it won't appear on screen): ")
+    if (
+        not clean(user)
+        or not clean(password)
+        or password != getpass.getpass("Type the same password again to confirm: ")
+    ):
+        stop("Check your username and make sure both passwords match. Nothing saved.")
+    path = save(name, host, group, user, password, seed)
+    print(f"Saved to {path}. To connect, run cisco-vpn connect {name}")
+
+
+def validate_name(name):
+    if not re.fullmatch("[A-Za-z0-9_-]{1,64}", name):
+        stop("Use letters, digits, hyphens or underscores for the shortcut.")
+
+
+def code_for(seed):
+    left = 30 - time.time() % 30
+    if left < 5:
+        time.sleep(left + 0.1)
+    return pyotp.TOTP(seed).now()
+
+
+def state():
+    output = query("state")
+    states = re.findall(r">> state: (\w+)", output)
+    if not states:
+        stop("Cisco state unavailable.")
+    targets = re.findall(r"Connected to ([^\r\n]+)", output)
+    return states[-1], targets[-1].strip().removesuffix(".") if targets and states[
+        -1
+    ] == "Connected" else ""
+
+
+def login(host, group, user, password, seed):
+    child = pexpect.spawn(cli(), ["-s", "connect", host], encoding="utf-8", echo=False)
+    deadline = time.monotonic() + 60
+    prompts = [
+        r"(?i)certificate warning|untrusted|connect anyway|login failed|authentication (?:failed|rejected)|certificate validation failure",
+        r"(?i)(?:^|[\r\n])[ \t]*(group|username|password|second password|answer|passcode|otp|verification code):[ \t]*(?:\[[^\r\n]*\][ \t]*)?$",
+        r">> state: Connected\b",
+        pexpect.EOF,
+        pexpect.TIMEOUT,
+    ]
+    expected = "group" if group else "username"
+    try:
+        while True:
+            result = child.expect(prompts, timeout=max(0, deadline - time.monotonic()))
+            if result in (2, 3):
+                return
+            if result != 1:
+                stop(
+                    "Cisco warning, rejection or timeout. Check Cisco directly. No retry."
+                )
+            prompt = child.match.group(1).lower()
+            if prompt not in ("group", "username", "password"):
+                prompt = "code"
+            if prompt != expected:
+                stop(
+                    "Unexpected or repeated prompt. Check group and sign-in method. No retry."
+                )
+            if prompt == "group":
+                matches = re.findall(
+                    r"(?m)^[ \t]*(\d+)\)[ \t]+" + re.escape(group) + r"[ \t\r]*$",
+                    child.before,
+                )
+                if len(matches) != 1:
+                    stop(
+                        "Group missing or ambiguous. Verify its exact label with Cisco."
+                    )
+                value, expected = matches[0], "username"
+            elif prompt == "username":
+                value, expected = user, "password"
+            elif prompt == "password":
+                value, expected = password, "done" if seed is None else "code"
+            else:
+                value, expected = code_for(seed), "done"
+            child.send(value + "\r")
+    finally:
+        child.close(force=True)
+
+
+def main(action="status", name=None):
+    if action in ("discover", "status", "setup") and name is None:
+        if action == "discover":
+            discover()
+        elif action == "status":
+            print(*state())
+        else:
+            setup()
+        return
+    if action not in ("connect", "disconnect", "forget", "info") or not name:
+        stop(
+            "Usage: cisco-vpn [discover|setup|status|connect NAME|disconnect NAME|info NAME|forget NAME]"
+        )
+    path = shortcut(name)
+    if action == "forget":
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            stop("Shortcut not found.")
+        return print(f"Deleted {path}.")
+    host, group, user, password, seed = load(path)
+    if action == "info":
+        mode = "password only" if seed is None else "automatic TOTP"
+        return print(host, group or "(no menu)", mode)
+    status, target = state()
+    if status == "Connected":
+        if target != host:
+            stop("Cannot confirm matching gateway. Active VPN left unchanged.")
+        if action == "connect":
+            return print("Already connected to gateway", target)
+        query("disconnect")
+        if state()[0] != "Disconnected":
+            stop("Disconnect unconfirmed.")
+        return print("Disconnected")
+    if status != "Disconnected":
+        stop("Cisco is busy or unavailable. Left unchanged.")
+    if action == "disconnect":
+        return print("Already disconnected")
+    login(host, group, user, password, seed)
+    if state() != ("Connected", host):
+        stop("Could not confirm exact destination. Check Cisco status before retrying.")
+    print("Connected", host)
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except KeyboardInterrupt:
+        stop("Cancelled.")
+    except Exception as exc:  # noqa: BLE001 - never expose credential-bearing exception text
+        stop(
+            f"VPN operation failed ({type(exc).__name__}). Check Cisco and your shortcut file. No retry."
+        )

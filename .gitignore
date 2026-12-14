@@ -1,0 +1,10 @@
+.env*
+credentials
+__pycache__/
+.DS_Store
+.venv/
+.ruff_cache/
+.pytest_cache/
+.config/cisco-vpn/
+cisco-vpn/*.json
+credentials.json
